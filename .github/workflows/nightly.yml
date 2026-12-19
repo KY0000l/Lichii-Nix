@@ -1,0 +1,51 @@
+name: Lichii nightly
+on:
+  schedule:
+    - cron: '17 */4 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [flake.nix, nightly.json, .github/workflows/nightly.yml]
+permissions:
+  contents: write
+concurrency: lichii-nightly
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the x86_64 PGO asset digest
+        id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/zortos293/Lichii/releases/tags/nightly |
+            jq -e '
+              [.assets[] | select(.name == "lichii-linux-x86_64-pgo.AppImage" and .state == "uploaded")]
+              | if length != 1 then error("Expected one PGO AppImage") else .[0] end
+              | select(.digest | test("^sha256:[a-f0-9]{64}$"))
+              | {date: .updated_at[0:10], sha256: (.digest | split(":")[1])}
+            ' > "$RUNNER_TEMP/pin.json"
+          cp "$RUNNER_TEMP/pin.json" nightly.json
+          if ! git diff --quiet -- nightly.json || [[ ! -f flake.lock || "$GITHUB_EVENT_NAME" != schedule ]]; then
+            echo 'build=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: cachix/install-nix-action@v31
+        if: steps.pin.outputs.build == 'true'
+      - name: Build before publishing
+        if: steps.pin.outputs.build == 'true'
+        run: |
+          nix flake lock
+          git add flake.lock nightly.json
+          nix flake check --no-build
+          nix build .#lichii -L
+          test -x result/bin/lichii
+          test -s result/share/applications/lichii.desktop
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m "lichii: update nightly $(jq -r .date nightly.json)"
+            git push origin HEAD:main
+          fi
